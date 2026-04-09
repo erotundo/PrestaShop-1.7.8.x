@@ -108,6 +108,7 @@ class CartCore extends ObjectModel
 
     protected static $_nbProducts = [];
     protected static $_isVirtualCart = [];
+    protected static $_orderTotalCache = [];
 
     protected $_products = null;
     protected $_products_with_separated_gifts = null;
@@ -248,6 +249,7 @@ class CartCore extends ObjectModel
     {
         static::$_nbProducts = [];
         static::$_isVirtualCart = [];
+        static::$_orderTotalCache = [];
         static::$_totalWeight = [];
         static::$_carriers = null;
         static::$_taxes_rate = null;
@@ -267,6 +269,21 @@ class CartCore extends ObjectModel
         }
         if (isset(self::$_totalWeight[$this->id])) {
             unset(self::$_totalWeight[$this->id]);
+        }
+        $this->_products = null;
+        $this->_products_with_separated_gifts = null;
+        $this->resetOrderTotalCache();
+    }
+
+    /**
+     * reset order total cache
+     */
+    public function resetOrderTotalCache()
+    {
+        foreach (array_keys(static::$_orderTotalCache) as $cache_id) {
+            if (strpos($cache_id, (int) $this->id . '_') === 0) {
+                unset(static::$_orderTotalCache[$cache_id]);
+            }
         }
     }
 
@@ -1453,6 +1470,7 @@ class CartCore extends ObjectModel
         Cache::clean('Cart::getOrderedCartRulesIds_' . $this->id . '-' . CartRule::FILTER_ACTION_REDUCTION . '-ids');
         Cache::clean('Cart::getOrderedCartRulesIds_' . $this->id . '-' . CartRule::FILTER_ACTION_GIFT . '-ids');
         Cache::clean('getContextualValue_*');
+        $this->resetOrderTotalCache();
 
         if ((int) $cartRule->gift_product) {
             $this->updateQty(
@@ -1649,6 +1667,48 @@ class CartCore extends ObjectModel
      *
      * @return bool|int Whether the quantity has been successfully updated
      */
+    /**
+     * Batch update quantities
+     *
+     * @param array $product_list Array of arrays with product details
+     * @param bool $auto_add_cart_rule
+     * @param bool $useOrderPrices
+     *
+     * @return bool
+     */
+    public function updateQtys(array $product_list, $auto_add_cart_rule = true, bool $useOrderPrices = false)
+    {
+        $success = true;
+        foreach ($product_list as $product) {
+            $success &= (bool) $this->updateQty(
+                $product['quantity'],
+                $product['id_product'],
+                $product['id_product_attribute'] ?? null,
+                $product['id_customization'] ?? false,
+                $product['operator'] ?? 'up',
+                $product['id_address_delivery'] ?? 0,
+                $product['shop'] ?? null,
+                false, // auto_add_cart_rule
+                $product['skipAvailabilityCheckOutOfStock'] ?? false,
+                $product['preserveGiftRemoval'] ?? true,
+                $useOrderPrices,
+                true // skip_cart_update
+            );
+        }
+
+        $this->update();
+
+        $context = Context::getContext()->cloneContext();
+        $context->cart = $this;
+        Cache::clean('getContextualValue_*');
+        CartRule::autoRemoveFromCart(null, $useOrderPrices);
+        if ($auto_add_cart_rule) {
+            CartRule::autoAddToCart($context, $useOrderPrices);
+        }
+
+        return (bool) $success;
+    }
+
     public function updateQty(
         $quantity,
         $id_product,
@@ -1660,7 +1720,8 @@ class CartCore extends ObjectModel
         $auto_add_cart_rule = true,
         $skipAvailabilityCheckOutOfStock = false,
         bool $preserveGiftRemoval = true,
-        bool $useOrderPrices = false
+        bool $useOrderPrices = false,
+        bool $skip_cart_update = false
     ) {
         if (!$shop) {
             $shop = Context::getContext()->shop;
@@ -1765,6 +1826,7 @@ class CartCore extends ObjectModel
                     AND `id_cart` = ' . (int) $this->id . '
                     LIMIT 1'
             );
+            $this->resetOrderTotalCache();
         } elseif ($operator == 'up') {
             /* Add product to the cart */
 
@@ -1812,6 +1874,11 @@ class CartCore extends ObjectModel
             if (!$result_add) {
                 return false;
             }
+            $this->resetOrderTotalCache();
+        }
+
+        if ($skip_cart_update) {
+            return true;
         }
 
         // Update the cart, it will automatically wipe all caches needed
@@ -1931,6 +1998,7 @@ class CartCore extends ObjectModel
 
         $result = Db::getInstance()->delete('cart_cart_rule', '`id_cart_rule` = ' . (int) $id_cart_rule . ' AND `id_cart` = ' . (int) $this->id, 1);
 
+        $this->resetOrderTotalCache();
         $cart_rule = new CartRule($id_cart_rule, (int) Configuration::get('PS_LANG_DEFAULT'));
         if ((bool) $result && (int) $cart_rule->gift_product) {
             $this->updateQty(1, $cart_rule->gift_product, $cart_rule->gift_product_attribute, false, 'down', 0, null, false, false, true, $useOrderPrices);
@@ -2015,6 +2083,7 @@ class CartCore extends ObjectModel
         AND `id_cart` = ' . (int) $this->id);
 
         if ($result) {
+            $this->resetOrderTotalCache();
             // Update the cart, it will automatically wipe all caches needed
             $return = $this->update();
 
@@ -2181,11 +2250,26 @@ class CartCore extends ObjectModel
         $type = Cart::BOTH,
         $products = null,
         $id_carrier = null,
-        $use_cache = false,
+        $use_cache = true,
         bool $keepOrderPrices = false
     ) {
         if ((int) $id_carrier <= 0) {
             $id_carrier = null;
+        }
+
+        $type = (int) $type;
+        $withTaxes = (bool) $withTaxes;
+        $keepOrderPrices = (bool) $keepOrderPrices;
+
+        if ($use_cache && null === $products) {
+            $cache_id = (int) $this->id . '_'
+                . ($withTaxes ? 'wt' : 'wot') . '_'
+                . $type . '_'
+                . (int) $id_carrier . '_'
+                . ($keepOrderPrices ? 'kp' : 'nkp');
+            if (isset(static::$_orderTotalCache[$cache_id])) {
+                return static::$_orderTotalCache[$cache_id];
+            }
         }
 
         // check type
@@ -2306,7 +2390,13 @@ class CartCore extends ObjectModel
         $value = $withTaxes ? $amount->getTaxIncluded() : $amount->getTaxExcluded();
 
         // Round it, return it
-        return Tools::ps_round($value, $computePrecision);
+        $result = Tools::ps_round($value, $computePrecision);
+
+        if ($use_cache && null === $products) {
+            static::$_orderTotalCache[$cache_id] = $result;
+        }
+
+        return $result;
     }
 
     /**
