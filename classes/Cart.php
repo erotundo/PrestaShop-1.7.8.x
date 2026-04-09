@@ -111,6 +111,7 @@ class CartCore extends ObjectModel
 
     protected $_products = null;
     protected $_products_with_separated_gifts = null;
+    protected $_orderTotalCache = [];
     protected static $_totalWeight = [];
     protected $_taxCalculationMethod = PS_TAX_EXC;
     protected static $_carriers = null;
@@ -268,6 +269,15 @@ class CartCore extends ObjectModel
         if (isset(self::$_totalWeight[$this->id])) {
             unset(self::$_totalWeight[$this->id]);
         }
+        $this->clearOrderTotalCache();
+    }
+
+    /**
+     * Clear the order total cache.
+     */
+    public function clearOrderTotalCache()
+    {
+        $this->_orderTotalCache = [];
     }
 
     /**
@@ -321,6 +331,7 @@ class CartCore extends ObjectModel
     {
         // Wipe all product-related caches, because something may just change
         $this->resetProductRelatedStaticCache();
+        $this->clearOrderTotalCache();
         $this->_products = null;
         $this->_products_with_separated_gifts = null;
 
@@ -1412,6 +1423,7 @@ class CartCore extends ObjectModel
      */
     public function addCartRule($id_cart_rule, bool $useOrderPrices = false)
     {
+        $this->clearOrderTotalCache();
         // You can't add a cart rule that does not exist
         $cartRule = new CartRule($id_cart_rule, Context::getContext()->language->id);
 
@@ -1919,6 +1931,7 @@ class CartCore extends ObjectModel
      */
     public function removeCartRule($id_cart_rule, bool $useOrderPrices = false)
     {
+        $this->clearOrderTotalCache();
         Cache::clean('Cart::getCartRules_' . $this->id . '-' . CartRule::FILTER_ACTION_ALL);
         Cache::clean('Cart::getCartRules_' . $this->id . '-' . CartRule::FILTER_ACTION_SHIPPING);
         Cache::clean('Cart::getCartRules_' . $this->id . '-' . CartRule::FILTER_ACTION_REDUCTION);
@@ -2188,6 +2201,13 @@ class CartCore extends ObjectModel
             $id_carrier = null;
         }
 
+        if (null === $products) {
+            $cacheKey = (int) $withTaxes . '_' . (int) $type . '_' . (int) $id_carrier . '_' . (int) $keepOrderPrices;
+            if (isset($this->_orderTotalCache[$cacheKey])) {
+                return $this->_orderTotalCache[$cacheKey];
+            }
+        }
+
         // check type
         $type = (int) $type;
         $allowedTypes = [
@@ -2305,8 +2325,12 @@ class CartCore extends ObjectModel
         // Apply taxes if required
         $value = $withTaxes ? $amount->getTaxIncluded() : $amount->getTaxExcluded();
 
-        // Round it, return it
-        return Tools::ps_round($value, $computePrecision);
+        $result = Tools::ps_round($value, $computePrecision);
+        if (null === $products) {
+            $this->_orderTotalCache[$cacheKey] = $result;
+        }
+
+        return $result;
     }
 
     /**
@@ -3350,6 +3374,7 @@ class CartCore extends ObjectModel
         if (empty($delivery_option)) {
             $this->delivery_option = '';
             $this->id_carrier = 0;
+            $this->clearOrderTotalCache();
 
             return;
         }
@@ -3373,6 +3398,7 @@ class CartCore extends ObjectModel
         }
 
         $this->delivery_option = json_encode($delivery_option);
+        $this->clearOrderTotalCache();
 
         // update auto cart rules
         CartRule::autoRemoveFromCart();
